@@ -1,0 +1,15 @@
+# Byte-compiled / optimized / DLL support
+__pycache__/
+*.py[cod]
+*$py.class
+
+# PyInstaller build directories
+build/
+dist/
+
+# Logs
+*.log
+
+# OS metadata
+.DS_Store
+Thumbs.db
