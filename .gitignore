@@ -9,7 +9,18 @@ dist/
 
 # Logs
 *.log
+*.log.*
+
+# Runtime data
+chrome_debug_profile/
+
+# Test caches
+.pytest_cache/
 
 # OS metadata
 .DS_Store
 Thumbs.db
+
+# Git 提交脚本（不需要提交）
+git提交.py
+git提交.py

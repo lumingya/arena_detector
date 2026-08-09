@@ -3,17 +3,183 @@ import json
 import difflib
 import collections
 import math
+import re
 import time
 import traceback
+import sys
+import http.server
+import socketserver
+import socket
+import tempfile
+import urllib.parse
 import webview
 import threading
 
-APP_DIR = os.path.dirname(os.path.abspath(__file__))
+APP_DIR = os.path.dirname(
+    os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__)
+)
+GLOBAL_CONFIG_PATH = os.path.join(APP_DIR, "global_config.json")
 MONITOR_LOG_PATH = os.path.join(APP_DIR, "arena_monitor.log")
 _MONITOR_LOG_LOCK = threading.Lock()
+_GLOBAL_CONFIG_LOCK = threading.RLock()
 _TRAY_ICON = None
 _TRAY_LOCK = threading.Lock()
 _TRAY_MONITOR_ACTIVE = False
+HTTP_SERVER_THREAD = None
+HTTP_SERVER = None
+HTTP_SERVER_LOCK = threading.Lock()
+try:
+    HTTP_SERVER_PORT = int(os.environ.get("ARENA_DETECTOR_API_PORT") or "8765")
+except ValueError:
+    HTTP_SERVER_PORT = 8765
+MAX_HTTP_REQUEST_BYTES = 1024 * 1024
+MAX_MONITOR_LOG_BYTES = 2 * 1024 * 1024
+APP_CONFIG_DEFAULTS = {
+    "last_workspace": "",
+    "auto_start": False,
+    "always_on_top": False,
+    "http_api_port": HTTP_SERVER_PORT,
+    "excluded_models": [],
+}
+STARTUP_REG_NAME = "ArenaDetector"
+
+
+def _normalize_port(value, default=HTTP_SERVER_PORT):
+    if not isinstance(default, int) or not 1 <= default <= 65535:
+        default = 8765
+    try:
+        port = int(value)
+    except (TypeError, ValueError):
+        return default
+    return port if 1 <= port <= 65535 else default
+
+
+def _write_json_atomic(file_path, data):
+    directory = os.path.dirname(os.path.abspath(file_path))
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            dir=directory,
+            prefix=f".{os.path.basename(file_path)}.",
+            suffix=".tmp",
+            delete=False,
+        ) as temp_file:
+            temp_path = temp_file.name
+            json.dump(data, temp_file, ensure_ascii=False, indent=2)
+            temp_file.write("\n")
+            temp_file.flush()
+            os.fsync(temp_file.fileno())
+        os.replace(temp_path, file_path)
+        temp_path = None
+    finally:
+        if temp_path:
+            try:
+                os.unlink(temp_path)
+            except FileNotFoundError:
+                pass
+
+
+def _rotate_monitor_log_locked():
+    try:
+        if not os.path.exists(MONITOR_LOG_PATH):
+            return
+        if os.path.getsize(MONITOR_LOG_PATH) < MAX_MONITOR_LOG_BYTES:
+            return
+        backup_path = MONITOR_LOG_PATH + ".1"
+        try:
+            os.unlink(backup_path)
+        except FileNotFoundError:
+            pass
+        os.replace(MONITOR_LOG_PATH, backup_path)
+    except OSError:
+        pass
+
+
+def normalize_bool(value):
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(value)
+
+
+def normalize_model_exclusions(value):
+    """Normalize a comma/newline separated model exclusion list."""
+    if isinstance(value, str):
+        values = re.split(r"[,，\n\r]+", value)
+    elif isinstance(value, (list, tuple, set)):
+        values = value
+    else:
+        values = []
+
+    result = []
+    seen = set()
+    for item in values:
+        model_name = str(item or "").strip()
+        if not model_name:
+            continue
+        key = normalize_model_key(model_name)
+        if key and key not in seen:
+            seen.add(key)
+            result.append(model_name)
+    return result
+
+
+def normalize_model_key(value):
+    """Compare model names independently of case, spaces, and punctuation."""
+    return re.sub(r"[^\w]+", "", str(value or "").strip().lower(), flags=re.UNICODE)
+
+
+def is_model_excluded(model_name, model_id="", excluded_models=None):
+    excluded_keys = {
+        normalize_model_key(item)
+        for item in normalize_model_exclusions(excluded_models)
+        if normalize_model_key(item)
+    }
+    if not excluded_keys:
+        return False
+    candidates = (model_name, model_id, resolve_arena_model_name(model_id))
+    return any(normalize_model_key(candidate) in excluded_keys for candidate in candidates if candidate)
+
+
+def load_global_config():
+    with _GLOBAL_CONFIG_LOCK:
+        data = dict(APP_CONFIG_DEFAULTS)
+        if os.path.exists(GLOBAL_CONFIG_PATH):
+            try:
+                with open(GLOBAL_CONFIG_PATH, "r", encoding="utf-8") as f:
+                    raw_data = json.load(f)
+                if isinstance(raw_data, dict):
+                    data.update(raw_data)
+            except Exception as e:
+                monitor_log("Config", f"读取全局配置失败: {e}")
+
+        data["last_workspace"] = str(data.get("last_workspace") or "")
+        data["auto_start"] = normalize_bool(data.get("auto_start"))
+        data["always_on_top"] = normalize_bool(data.get("always_on_top"))
+        data["http_api_port"] = _normalize_port(data.get("http_api_port"))
+        data["excluded_models"] = normalize_model_exclusions(data.get("excluded_models"))
+        return data
+
+
+def save_global_config(updates):
+    with _GLOBAL_CONFIG_LOCK:
+        data = load_global_config()
+        data.update(updates or {})
+        data["last_workspace"] = str(data.get("last_workspace") or "")
+        data["auto_start"] = normalize_bool(data.get("auto_start"))
+        data["always_on_top"] = normalize_bool(data.get("always_on_top"))
+        data["http_api_port"] = _normalize_port(data.get("http_api_port"))
+        data["excluded_models"] = normalize_model_exclusions(data.get("excluded_models"))
+        _write_json_atomic(GLOBAL_CONFIG_PATH, data)
+        return data
+
+
+def get_startup_command():
+    if getattr(sys, "frozen", False):
+        return f'"{os.path.abspath(sys.executable)}"'
+    return f'"{os.path.abspath(sys.executable)}" "{os.path.abspath(__file__)}"'
 
 
 def create_tray_image(is_active=False):
@@ -113,6 +279,7 @@ def monitor_log(tag, message):
     print(line, flush=True)
     try:
         with _MONITOR_LOG_LOCK:
+            _rotate_monitor_log_locked()
             with open(MONITOR_LOG_PATH, "a", encoding="utf-8") as f:
                 f.write(line + "\n")
     except Exception:
@@ -124,11 +291,33 @@ def log_exception(tag, message):
     monitor_log(tag, traceback.format_exc().rstrip())
 
 
+def _normalize_sample_payload(sample):
+    if not isinstance(sample, dict):
+        return None
+    prompt = str(sample.get("prompt") or "").strip()
+    model = str(sample.get("model") or "").strip()
+    response = str(sample.get("response") or "").strip()
+    if not prompt or not model or not response:
+        return None
+    data = dict(sample)
+    data["prompt"] = prompt
+    data["model"] = model
+    data["response"] = response
+    if isinstance(data.get("tags"), str):
+        data["tags"] = [t.strip() for t in data["tags"].split(",") if t.strip()]
+    return data
+
+
+class _ArenaDetectorHttpServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = False
+
+
 def get_default_arena_event_path():
     override = os.environ.get("ARENA_EVENT_FILE") or os.environ.get("ARENA_EVENT_BRIDGE_PATH")
     if override:
         return os.path.abspath(os.path.expanduser(override))
-    desktop_dir = os.path.dirname(APP_DIR)
+    desktop_dir = os.path.join(os.path.expanduser("~"), "Desktop")
     return os.path.join(desktop_dir, "useful", "projects", "普遍反代", "新测试版", "logs", "arena_events.jsonl")
 
 
@@ -146,7 +335,7 @@ def get_default_arena_model_map_path():
     override = os.environ.get("ARENA_MODEL_MAP_PATH")
     if override:
         return os.path.abspath(os.path.expanduser(override))
-    desktop_dir = os.path.dirname(APP_DIR)
+    desktop_dir = os.path.join(os.path.expanduser("~"), "Desktop")
     return os.path.join(
         desktop_dir,
         "useful",
@@ -729,6 +918,7 @@ class ArenaEventFileMonitorThread:
     MAX_SEEN_EVENTS = 1000
     INITIAL_REPLAY_BYTES = 2 * 1024 * 1024
     RECENT_EVENT_REPLAY_SECONDS = 30 * 60
+    IDLE_LOG_INTERVAL = 5 * 60
 
     def __init__(self, api_instance, event_path=None, auto_collect=False):
         self.api = api_instance
@@ -865,10 +1055,20 @@ class ArenaEventFileMonitorThread:
         self.api.notify_monitor_status(True, f"● 已接收 Arena 响应：A {len(resp_a)} 字，B {len(resp_b)} 字")
 
         if self.auto_collect:
-            model_a = str(event.get("model_id_a") or event.get("model_a") or "")
-            model_b = str(event.get("model_id_b") or event.get("model_b") or "")
+            model_a = str(event.get("model_a") or event.get("model_id_a") or "")
+            model_b = str(event.get("model_b") or event.get("model_id_b") or "")
+            model_id_a = str(event.get("model_id_a") or "")
+            model_id_b = str(event.get("model_id_b") or "")
             if model_a and model_b:
-                self.api.auto_save_revealed_samples(prompt, model_a, resp_a, model_b, resp_b)
+                self.api.auto_save_revealed_samples(
+                    prompt,
+                    model_a,
+                    resp_a,
+                    model_b,
+                    resp_b,
+                    model_id_a=model_id_a,
+                    model_id_b=model_id_b,
+                )
             else:
                 monitor_log("EventFile", "翻牌自动采样已开启，但事件中暂未包含 model_a/model_b，跳过自动入库")
 
@@ -893,7 +1093,7 @@ class ArenaEventFileMonitorThread:
                         self._process_event_line(line)
                     if self._initial_replay_cutoff is not None:
                         self._initial_replay_cutoff = None
-                elif now - self._last_idle_log_at >= 15:
+                elif now - self._last_idle_log_at >= self.IDLE_LOG_INTERVAL:
                     self._last_idle_log_at = now
                     monitor_log("EventFile", "事件文件监听中，暂无新 Arena 响应")
 
@@ -905,8 +1105,7 @@ class ArenaEventFileMonitorThread:
         finally:
             monitor_log("EventFile", "事件文件监听线程退出")
             self.running = False
-            if getattr(self.api, "monitor", None) is self:
-                self.api.monitor = None
+            self.api._release_monitor_reference(self)
 
 
 class ArenaMonitorThread:
@@ -1367,20 +1566,23 @@ class ArenaMonitorThread:
             if self.reveal_poller:
                 self.reveal_poller.stop()
                 self.reveal_poller = None
-            self.api.monitor = None
+            self.api._release_monitor_reference(self)
 
 class ArenaDetectorApi:
     def __init__(self):
         self.current_dir = ""
         self.dataset = []
         self.monitor = None
+        self.monitor_lock = threading.RLock()
         self.auto_collect_enabled = False
         self.db_lock = threading.Lock()  # 对数据集列表与磁盘文件的读写进行同步保护的互斥锁
+        self.http_api_port = None
         self.default_fingerprints = {
             "豆包": ["字节跳动", "豆包", "doubao", "bytedance", "coze"],
             "ChatGPT": ["openai", "chatgpt", "gpt-4o", "gpt-4", "gpt-3.5", "gpt-4o-mini", "chatgpt-4o"],
             "Claude": ["anthropic", "claude-3-5", "claude-3", "sonnet", "haiku", "opus", "claude 3.5"],
             "Gemini": ["google", "gemini", "谷歌", "gemini-1.5", "gemini-pro", "gemini-flash"],
+            "GLM": ["glm", "zhipu", "智谱", "chatglm"],
             "Kimi": ["moonshot", "月之暗面", "kimi", "kimi.ai"],
             "DeepSeek": ["deepseek", "深度求索", "deepseek-coder", "deepseek-chat"],
             "文心一言": ["百度", "文心", "ernie", "yiyan"],
@@ -1438,9 +1640,62 @@ class ArenaDetectorApi:
         except Exception as e:
             return {"success": False, "error": str(e)}
 
+    def set_window_on_top(self, enabled):
+        try:
+            enabled = normalize_bool(enabled)
+            if webview.windows:
+                webview.windows[0].on_top = enabled
+            return {"success": True, "always_on_top": enabled}
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+
+    def get_api_status(self):
+        try:
+            with self.db_lock:
+                dataset_count = len(self.dataset)
+            return {
+                "success": True,
+                "current_workspace": self.current_dir,
+                "dataset_count": dataset_count,
+                "http_api_port": self.http_api_port,
+                "http_api_url": self.get_http_api_url(),
+            }
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+
+    def get_http_api_url(self):
+        if not self.http_api_port:
+            return ""
+        return f"http://127.0.0.1:{self.http_api_port}/api/judge"
+
+    def judge_response(self, prompt, response, settings=None):
+        prompt = str(prompt or "").strip()
+        response = str(response or "").strip()
+        if not prompt:
+            return {"success": False, "error": "prompt 不能为空"}
+        if not response:
+            return {"success": False, "error": "response 不能为空"}
+
+        result = self.predict_models(prompt, response, response, settings)
+        if not result.get("success"):
+            return result
+
+        predictions = list(result.get("predictions_a") or [])
+        return {
+            "success": True,
+            "prompt": prompt,
+            "response": response,
+            "best_model": predictions[0]["model"] if predictions else "未知模型",
+            "predictions": predictions,
+            "evidence": list(result.get("evidence_a") or []),
+            "dataset_count": len(self.dataset),
+            "current_workspace": self.current_dir,
+        }
+
     def close_app(self):
         try:
             self.stop_auto_monitor()
+            stop_http_api_server()
             stop_system_tray()
             if webview.windows:
                 webview.windows[0].destroy()
@@ -1497,22 +1752,91 @@ class ArenaDetectorApi:
 
     # ================= 自动本地存储替代 LocalStorage API =================
 
+    def _read_startup_enabled(self):
+        if os.name != "nt":
+            return False
+        try:
+            import winreg
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Run",
+                0,
+                winreg.KEY_READ,
+            ) as key:
+                value, _ = winreg.QueryValueEx(key, STARTUP_REG_NAME)
+            return str(value or "").strip() == get_startup_command()
+        except FileNotFoundError:
+            return False
+        except Exception as e:
+            monitor_log("Config", f"读取开机自启动状态失败: {e}")
+            return False
+
+    def _set_startup_enabled(self, enabled):
+        if os.name != "nt":
+            return {"success": False, "error": "当前系统不支持 Windows 开机自启动设置"}
+        try:
+            import winreg
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Run",
+                0,
+                winreg.KEY_SET_VALUE,
+            ) as key:
+                if enabled:
+                    winreg.SetValueEx(key, STARTUP_REG_NAME, 0, winreg.REG_SZ, get_startup_command())
+                else:
+                    try:
+                        winreg.DeleteValue(key, STARTUP_REG_NAME)
+                    except FileNotFoundError:
+                        pass
+            return {"success": True}
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+
+    def get_app_config(self):
+        try:
+            config = load_global_config()
+            registry_auto_start = self._read_startup_enabled()
+            if config["auto_start"] != registry_auto_start:
+                config["auto_start"] = registry_auto_start
+                save_global_config({"auto_start": registry_auto_start})
+            return {"success": True, "config": config}
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+
+    def save_app_config(self, config):
+        try:
+            config = config if isinstance(config, dict) else {}
+            updates = {}
+
+            if "auto_start" in config:
+                auto_start = normalize_bool(config.get("auto_start"))
+                startup_res = self._set_startup_enabled(auto_start)
+                if not startup_res.get("success"):
+                    return startup_res
+                updates["auto_start"] = auto_start
+
+            if "always_on_top" in config:
+                always_on_top = normalize_bool(config.get("always_on_top"))
+                top_res = self.set_window_on_top(always_on_top)
+                if not top_res.get("success"):
+                    return top_res
+                updates["always_on_top"] = always_on_top
+
+            if "excluded_models" in config:
+                updates["excluded_models"] = normalize_model_exclusions(config.get("excluded_models"))
+
+            saved = save_global_config(updates)
+            return {"success": True, "config": saved}
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+
     def get_last_workspace(self):
-        config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "global_config.json")
-        if os.path.exists(config_path):
-            try:
-                with open(config_path, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-                    return data.get("last_workspace", "")
-            except Exception:
-                pass
-        return ""
+        return load_global_config().get("last_workspace", "")
 
     def save_last_workspace(self, workspace_path):
-        config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "global_config.json")
         try:
-            with open(config_path, 'w', encoding='utf-8') as f:
-                json.dump({"last_workspace": workspace_path}, f, ensure_ascii=False, indent=2)
+            save_global_config({"last_workspace": workspace_path})
             return {"success": True}
         except Exception as e:
             return {"success": False, "error": str(e)}
@@ -1521,23 +1845,45 @@ class ArenaDetectorApi:
         if not dir_path or not os.path.isdir(dir_path):
             return {"success": False, "error": "目录不存在"}
         file_path = os.path.join(dir_path.replace('\\', '/'), "arena_settings.json")
-        fingerprints = self.default_fingerprints
+        fingerprints = {model: list(keywords) for model, keywords in self.default_fingerprints.items()}
         if os.path.exists(file_path):
             try:
                 with open(file_path, 'r', encoding='utf-8') as f:
                     settings = json.load(f)
-                    fingerprints = settings.get("fingerprints", self.default_fingerprints)
-            except Exception:
-                pass
+                    saved_fingerprints = settings.get("fingerprints", {})
+                    if isinstance(saved_fingerprints, dict):
+                        for model, keywords in saved_fingerprints.items():
+                            model_name = str(model or "").strip()
+                            if not model_name:
+                                continue
+                            if isinstance(keywords, str):
+                                keywords = keywords.split(",")
+                            if isinstance(keywords, list):
+                                fingerprints[model_name] = [
+                                    str(item).strip() for item in keywords if str(item).strip()
+                                ]
+            except Exception as e:
+                return {"success": False, "error": f"读取模型指纹配置失败: {e}"}
         return {"success": True, "fingerprints": fingerprints}
 
     def save_settings(self, dir_path, fingerprints):
         if not dir_path or not os.path.isdir(dir_path):
             return {"success": False, "error": "目录不存在"}
+        if not isinstance(fingerprints, dict):
+            return {"success": False, "error": "模型指纹配置必须是对象"}
         file_path = os.path.join(dir_path.replace('\\', '/'), "arena_settings.json")
         try:
-            with open(file_path, 'w', encoding='utf-8') as f:
-                json.dump({"fingerprints": fingerprints}, f, ensure_ascii=False, indent=2)
+            normalized = {}
+            for model, keywords in fingerprints.items():
+                model_name = str(model or "").strip()
+                if not model_name:
+                    continue
+                if isinstance(keywords, str):
+                    keywords = keywords.split(",")
+                if not isinstance(keywords, list):
+                    return {"success": False, "error": f"模型 {model_name} 的指纹必须是数组或逗号分隔文本"}
+                normalized[model_name] = [str(item).strip() for item in keywords if str(item).strip()]
+            _write_json_atomic(file_path, {"fingerprints": normalized})
             return {"success": True}
         except Exception as e:
             return {"success": False, "error": str(e)}
@@ -1547,37 +1893,53 @@ class ArenaDetectorApi:
     def start_auto_monitor(self, port=9222, auto_collect=False):
         backend = get_arena_monitor_backend()
         monitor_log("API", f"start_auto_monitor 调用: backend={backend}, port={port}, auto_collect={auto_collect}")
-        self.auto_collect_enabled = auto_collect
-        if self.monitor and self.monitor.running:
-            self.monitor.auto_collect = auto_collect
-            monitor_log("API", "监听线程已在运行，仅更新 auto_collect")
-            return {"success": True}
+        auto_collect = normalize_bool(auto_collect)
+        with self.monitor_lock:
+            self.auto_collect_enabled = auto_collect
+            if self.monitor and self.monitor.running:
+                self.monitor.auto_collect = auto_collect
+                monitor_log("API", "监听线程已在运行，仅更新 auto_collect")
+                return {"success": True}
 
-        if backend in ("browser", "cdp", "legacy"):
-            self.monitor = ArenaMonitorThread(self, port=port, auto_collect=auto_collect)
-        else:
-            self.monitor = ArenaEventFileMonitorThread(
-                self,
-                event_path=get_default_arena_event_path(),
-                auto_collect=auto_collect,
-            )
-        self.monitor.start()
+            if backend in ("browser", "cdp", "legacy"):
+                self.monitor = ArenaMonitorThread(self, port=_normalize_port(port, 9222), auto_collect=auto_collect)
+            else:
+                self.monitor = ArenaEventFileMonitorThread(
+                    self,
+                    event_path=get_default_arena_event_path(),
+                    auto_collect=auto_collect,
+                )
+            self.monitor.start()
         return {"success": True}
 
     def stop_auto_monitor(self):
         monitor_log("API", "stop_auto_monitor 调用")
-        if self.monitor:
-            self.monitor.stop()
+        with self.monitor_lock:
+            monitor = self.monitor
             self.monitor = None
+        if monitor:
+            monitor.stop()
+            thread = getattr(monitor, "thread", None)
+            if thread and thread is not threading.current_thread():
+                thread.join(timeout=2.0)
+                if thread.is_alive():
+                    monitor_log("API", "监听线程未在 2 秒内退出，将由守护线程继续清理")
         self.notify_monitor_status(False, "监听已关闭")
         return {"success": True}
 
     def update_auto_collect(self, enabled):
         monitor_log("API", f"update_auto_collect 调用: enabled={enabled}")
-        self.auto_collect_enabled = enabled
-        if self.monitor:
-            self.monitor.auto_collect = enabled
+        enabled = normalize_bool(enabled)
+        with self.monitor_lock:
+            self.auto_collect_enabled = enabled
+            if self.monitor:
+                self.monitor.auto_collect = enabled
         return {"success": True}
+
+    def _release_monitor_reference(self, monitor):
+        with self.monitor_lock:
+            if self.monitor is monitor:
+                self.monitor = None
 
     def push_monitored_data(self, prompt, resp_a, resp_b):
         try:
@@ -1606,54 +1968,67 @@ class ArenaDetectorApi:
         except Exception as e:
             log_exception("Status", f"推送状态失败: {e}")
 
-    def auto_save_revealed_samples(self, prompt, model_a, resp_a, model_b, resp_b):
+    def auto_save_revealed_samples(self, prompt, model_a, resp_a, model_b, resp_b, model_id_a="", model_id_b=""):
+        prompt = str(prompt or "").strip()
+        resp_a = str(resp_a or "").strip()
+        resp_b = str(resp_b or "").strip()
+        raw_model_a = str(model_a or "").strip()
+        raw_model_b = str(model_b or "").strip()
+        raw_model_id_a = str(model_id_a or "").strip()
+        raw_model_id_b = str(model_id_b or "").strip()
+        model_a = resolve_arena_model_name(raw_model_a)
+        model_b = resolve_arena_model_name(raw_model_b)
+        if not prompt or not model_a or not model_b or not resp_a or not resp_b:
+            monitor_log("AutoCollect", "自动采样跳过: prompt、模型名或回复为空")
+            return {"success": False, "error": "自动采样数据不完整"}
+
         with self.db_lock:
             if not self.current_dir or not os.path.isdir(self.current_dir):
                 monitor_log("AutoCollect", f"自动采样跳过: 工作区未加载或不存在 current_dir={self.current_dir!r}")
-                return
+                return {"success": False, "error": "工作区未加载或不存在"}
 
-            raw_model_a = str(model_a or "").strip()
-            raw_model_b = str(model_b or "").strip()
-            model_a = resolve_arena_model_name(raw_model_a)
-            model_b = resolve_arena_model_name(raw_model_b)
             monitor_log(
                 "AutoCollect",
                 f"准备保存翻牌采样: model_a={model_a!r}, model_b={model_b!r}, "
                 f"raw_model_a={raw_model_a!r}, raw_model_b={raw_model_b!r}, "
+                f"model_id_a={raw_model_id_a!r}, model_id_b={raw_model_id_b!r}, "
                 f"prompt_len={len(prompt or '')}, resp_a_len={len(resp_a or '')}, resp_b_len={len(resp_b or '')}"
             )
 
             def already_has_sample(model, response):
                 for item in self.dataset:
                     if (
-                        str(item.get("prompt") or "") == str(prompt or "")
-                        and str(item.get("model") or "") == str(model or "")
-                        and str(item.get("response") or "") == str(response or "")
+                        str(item.get("prompt") or "") == prompt
+                        and str(item.get("model") or "") == model
+                        and str(item.get("response") or "") == response
                     ):
                         return True
                 return False
-                
+
+            used_ids = {
+                int(item.get("id"))
+                for item in self.dataset
+                if isinstance(item, dict) and str(item.get("id") or "").isdigit()
+            }
             samples_to_add = []
             if not already_has_sample(model_a, resp_a):
                 samples_to_add.append({
-                    "id": int(time.time() * 1000),
+                    "id": self._next_unique_sample_id(0, used_ids),
                     "prompt": prompt,
                     "model": model_a,
-                    "model_id": raw_model_a if raw_model_a and raw_model_a != model_a else "",
+                    "model_id": raw_model_id_a if raw_model_id_a and raw_model_id_a != model_a else (raw_model_a if raw_model_a and raw_model_a != model_a else ""),
                     "response": resp_a,
                     "tags": ["自动收集"]
                 })
             else:
                 monitor_log("AutoCollect", f"跳过重复采样: model={model_a!r}, side=A")
 
-            time.sleep(0.01)
-
             if not already_has_sample(model_b, resp_b):
                 samples_to_add.append({
-                    "id": int(time.time() * 1000),
+                    "id": self._next_unique_sample_id(0, used_ids),
                     "prompt": prompt,
                     "model": model_b,
-                    "model_id": raw_model_b if raw_model_b and raw_model_b != model_b else "",
+                    "model_id": raw_model_id_b if raw_model_id_b and raw_model_id_b != model_b else (raw_model_b if raw_model_b and raw_model_b != model_b else ""),
                     "response": resp_b,
                     "tags": ["自动收集"]
                 })
@@ -1662,21 +2037,25 @@ class ArenaDetectorApi:
 
             if not samples_to_add:
                 monitor_log("AutoCollect", "本次翻牌采样已存在，未重复写入")
-                return
+                return {"success": True, "added": 0}
 
-            self.dataset.extend(samples_to_add)
-            
+            next_dataset = self.dataset + samples_to_add
             file_path = os.path.join(self.current_dir, "arena_dataset.json")
             try:
-                with open(file_path, 'w', encoding='utf-8') as f:
-                    json.dump(self.dataset, f, ensure_ascii=False, indent=2)
+                self._write_dataset_locked(file_path, next_dataset)
+                self.dataset = next_dataset
                 monitor_log("AutoCollect", f"自动采样已保存: file={file_path}, total={len(self.dataset)}")
-                
-                if webview.windows:
-                    window = webview.windows[0]
-                    window.evaluate_js(f"onAutoCollectSaved({json.dumps(model_a)}, {json.dumps(model_b)})")
             except Exception as e:
-                print(f"[API] 自动采样保存失败: {e}")
+                monitor_log("AutoCollect", f"自动采样保存失败: {e}")
+                return {"success": False, "error": str(e)}
+
+        if webview.windows:
+            try:
+                window = webview.windows[0]
+                window.evaluate_js(f"onAutoCollectSaved({json.dumps(model_a)}, {json.dumps(model_b)})")
+            except Exception as e:
+                monitor_log("AutoCollect", f"自动采样已保存，但 UI 通知失败: {e}")
+        return {"success": True, "added": len(samples_to_add)}
 
     # ================= 数据集管理 API =================
 
@@ -1696,9 +2075,8 @@ class ArenaDetectorApi:
     def _dataset_file_path(self, dir_path):
         return os.path.join(dir_path.replace('\\', '/'), "arena_dataset.json")
 
-    def _write_dataset_locked(self, file_path):
-        with open(file_path, 'w', encoding='utf-8') as f:
-            json.dump(self.dataset, f, ensure_ascii=False, indent=2)
+    def _write_dataset_locked(self, file_path, dataset=None):
+        _write_json_atomic(file_path, self.dataset if dataset is None else dataset)
 
     def _dialog_path(self, result):
         if not result:
@@ -1758,6 +2136,21 @@ class ArenaDetectorApi:
             normalized.append(sample)
         return normalized
 
+    def _normalize_persisted_samples(self, raw_data):
+        if not isinstance(raw_data, list):
+            raise ValueError("数据文件顶层必须是 JSON 数组")
+
+        normalized = []
+        used_ids = set()
+        for index, item in enumerate(raw_data, start=1):
+            sample = _normalize_sample_payload(item)
+            if sample is None:
+                raise ValueError(f"第 {index} 条记录缺少 prompt、model 或 response")
+            sample["id"] = self._next_unique_sample_id(sample.get("id"), used_ids)
+            sample["tags"] = self._normalize_sample_tags(sample.get("tags"))
+            normalized.append(sample)
+        return normalized
+
     def export_samples(self, dir_path):
         if not dir_path or not os.path.isdir(dir_path):
             return {"success": False, "error": "目录不存在或无效"}
@@ -1782,8 +2175,7 @@ class ArenaDetectorApi:
                 self.current_dir = dir_path.replace('\\', '/')
                 data = list(self.dataset)
 
-            with open(file_path, 'w', encoding='utf-8') as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+            _write_json_atomic(file_path, data)
             return {"success": True, "path": file_path, "count": len(data)}
         except Exception as e:
             return {"success": False, "error": f"导出失败: {str(e)}"}
@@ -1874,8 +2266,7 @@ class ArenaDetectorApi:
             return
 
         try:
-            with open(file_path, 'w', encoding='utf-8') as f:
-                json.dump(self.dataset, f, ensure_ascii=False, indent=2)
+            self._write_dataset_locked(file_path)
             monitor_log("ModelMap", f"已迁移采样库模型名: file={file_path}, total={len(self.dataset)}")
         except Exception as e:
             monitor_log("ModelMap", f"采样库模型名迁移写入失败: file={file_path}, error={e}")
@@ -1884,46 +2275,62 @@ class ArenaDetectorApi:
         if not dir_path or not os.path.isdir(dir_path):
             return {"success": False, "error": "目录不存在或无效"}
         with self.db_lock:
-            self.current_dir = dir_path.replace('\\', '/')
-            file_path = os.path.join(self.current_dir, "arena_dataset.json")
+            normalized_dir = dir_path.replace('\\', '/')
+            file_path = os.path.join(normalized_dir, "arena_dataset.json")
             if os.path.exists(file_path):
                 try:
                     with open(file_path, 'r', encoding='utf-8') as f:
-                        self.dataset = json.load(f)
+                        raw_data = json.load(f)
+                    loaded_dataset = self._normalize_persisted_samples(raw_data)
                 except Exception as e:
                     return {"success": False, "error": f"读取数据文件失败: {str(e)}"}
             else:
-                self.dataset = []
+                loaded_dataset = []
+            self.current_dir = normalized_dir
+            self.dataset = loaded_dataset
             self._migrate_dataset_model_names(file_path)
             return {"success": True, "data": self.dataset}
 
     def save_sample(self, dir_path, sample):
         if not dir_path or not os.path.isdir(dir_path):
             return {"success": False, "error": "目录不存在或无效"}
+        normalized_sample = _normalize_sample_payload(sample)
+        if normalized_sample is None:
+            return {"success": False, "error": "prompt、model 和 response 均不能为空"}
         with self.db_lock:
-            self.current_dir = dir_path.replace('\\', '/')
-            file_path = os.path.join(self.current_dir, "arena_dataset.json")
+            normalized_dir = dir_path.replace('\\', '/')
+            file_path = os.path.join(normalized_dir, "arena_dataset.json")
+            normalized_sample["tags"] = self._normalize_sample_tags(normalized_sample.get("tags"))
+            try:
+                requested_id = int(normalized_sample.get("id") or 0)
+            except (TypeError, ValueError):
+                requested_id = 0
 
-            if "id" not in sample or not sample["id"]:
-                sample["id"] = int(time.time() * 1000)
-            
-            if isinstance(sample.get("tags"), str):
-                sample["tags"] = [t.strip() for t in sample["tags"].split(",") if t.strip()]
+            used_ids = {
+                int(item.get("id"))
+                for item in self.dataset
+                if isinstance(item, dict)
+                and str(item.get("id") or "").isdigit()
+                and int(item.get("id")) != requested_id
+            }
+            normalized_sample["id"] = self._next_unique_sample_id(requested_id, used_ids)
 
             existing_idx = -1
             for idx, item in enumerate(self.dataset):
-                if item.get("id") == sample["id"]:
+                if item.get("id") == normalized_sample["id"]:
                     existing_idx = idx
                     break
 
+            next_dataset = list(self.dataset)
             if existing_idx != -1:
-                self.dataset[existing_idx] = sample
+                next_dataset[existing_idx] = normalized_sample
             else:
-                self.dataset.append(sample)
+                next_dataset.append(normalized_sample)
 
             try:
-                with open(file_path, 'w', encoding='utf-8') as f:
-                    json.dump(self.dataset, f, ensure_ascii=False, indent=2)
+                self._write_dataset_locked(file_path, next_dataset)
+                self.current_dir = normalized_dir
+                self.dataset = next_dataset
                 return {"success": True, "data": self.dataset}
             except Exception as e:
                 return {"success": False, "error": f"保存文件失败: {str(e)}"}
@@ -1931,42 +2338,78 @@ class ArenaDetectorApi:
     def delete_sample(self, dir_path, sample_id):
         if not dir_path or not os.path.isdir(dir_path):
             return {"success": False, "error": "目录不存在或无效"}
+        try:
+            sample_id = int(sample_id)
+        except (TypeError, ValueError):
+            return {"success": False, "error": "采样 ID 无效"}
         with self.db_lock:
-            self.current_dir = dir_path.replace('\\', '/')
-            file_path = os.path.join(self.current_dir, "arena_dataset.json")
-
-            self.dataset = [item for item in self.dataset if item.get("id") != sample_id]
+            normalized_dir = dir_path.replace('\\', '/')
+            file_path = os.path.join(normalized_dir, "arena_dataset.json")
+            next_dataset = [item for item in self.dataset if item.get("id") != sample_id]
 
             try:
-                with open(file_path, 'w', encoding='utf-8') as f:
-                    json.dump(self.dataset, f, ensure_ascii=False, indent=2)
+                self._write_dataset_locked(file_path, next_dataset)
+                self.current_dir = normalized_dir
+                self.dataset = next_dataset
                 return {"success": True, "data": self.dataset}
             except Exception as e:
                 return {"success": False, "error": f"删除失败: {str(e)}"}
 
     def predict_models(self, prompt, response_a, response_b, settings=None):
+        excluded_models = normalize_model_exclusions(load_global_config().get("excluded_models"))
         with self.db_lock:
-            if not self.dataset:
-                return {
-                    "success": False, 
-                    "error": "当前工作区数据集为空，请先录入一些历史采样数据！"
-                }
-            dataset_copy = list(self.dataset)
-        
-        if not settings:
-            settings = {
-                "prompt_similarity_weight": 0.3,
-                "response_similarity_weight": 0.5,
-                "fingerprint_weight": 0.2,
-                "similarity_threshold": 0.6
+            dataset_copy = [
+                dict(sample)
+                for sample in self.dataset
+                if _normalize_sample_payload(sample)
+                and not is_model_excluded(
+                    sample.get("model"), sample.get("model_id"), excluded_models
+                )
+            ]
+        if not dataset_copy:
+            return {
+                "success": False,
+                "error": "当前工作区数据集为空，请先录入一些历史采样数据！"
             }
-        
-        w_prompt = float(settings.get("prompt_similarity_weight", 0.3))
-        w_resp = float(settings.get("response_similarity_weight", 0.5))
-        w_finger = float(settings.get("fingerprint_weight", 0.2))
-        sim_threshold = float(settings.get("similarity_threshold", 0.6))
-        
-        fingerprints_dict = settings.get("fingerprints", self.default_fingerprints)
+
+        settings = settings if isinstance(settings, dict) else {}
+
+        def bounded_float(key, default, minimum=0.0, maximum=1.0):
+            try:
+                value = float(settings.get(key, default))
+            except (TypeError, ValueError):
+                return default
+            if not math.isfinite(value):
+                return default
+            return max(minimum, min(maximum, value))
+
+        w_prompt = bounded_float("prompt_similarity_weight", 0.3)
+        w_resp = bounded_float("response_similarity_weight", 0.5)
+        w_finger = bounded_float("fingerprint_weight", 0.2)
+        sim_threshold = bounded_float("similarity_threshold", 0.6)
+        weight_sum = max(w_prompt + w_resp, 0.01)
+        prompt_ratio = max(0.2, min(0.8, w_prompt / weight_sum))
+        response_ratio = 1.0 - prompt_ratio
+
+        raw_fingerprints = settings.get("fingerprints", self.default_fingerprints)
+        if not isinstance(raw_fingerprints, dict):
+            raw_fingerprints = self.default_fingerprints
+        fingerprints_dict = {}
+        for family_name, keywords in raw_fingerprints.items():
+            family_name = str(family_name or "").strip()
+            if not family_name:
+                continue
+            if isinstance(keywords, str):
+                keywords = keywords.split(",")
+            if not isinstance(keywords, (list, tuple, set)):
+                continue
+            fingerprints_dict[family_name] = [
+                str(keyword).strip()
+                for keyword in keywords
+                if str(keyword).strip()
+            ]
+        if not fingerprints_dict:
+            fingerprints_dict = dict(self.default_fingerprints)
         dataset_models = sorted({
             str(sample.get("model") or "").strip()
             for sample in dataset_copy
@@ -1976,6 +2419,7 @@ class ArenaDetectorApi:
             "ChatGPT": ["chatgpt", "openai", "gpt-", "gpt.", "o1", "o3", "o4"],
             "Claude": ["claude", "anthropic"],
             "Gemini": ["gemini", "google"],
+            "GLM": ["glm", "zhipu", "智谱", "chatglm"],
             "Kimi": ["kimi", "moonshot"],
             "DeepSeek": ["deepseek"],
             "通义千问": ["qwen", "通义", "千问"],
@@ -2013,6 +2457,7 @@ class ArenaDetectorApi:
             "ChatGPT": ["chatgpt", "openai", "gpt"],
             "Claude": ["claude", "anthropic"],
             "Gemini": ["gemini", "google"],
+            "GLM": ["glm", "zhipu", "智谱", "chatglm"],
             "Kimi": ["kimi", "moonshot", "月之暗面"],
             "DeepSeek": ["deepseek", "深度求索"],
             "通义千问": ["qwen", "通义", "千问", "阿里"],
@@ -2026,10 +2471,27 @@ class ArenaDetectorApi:
             if not term_lower or term_lower not in text_lower:
                 return False
             identity_markers = (
-                "我是", "我叫", "模型", "由", "开发", "基于", "来自",
-                "i am", "i'm", "im ", "as ", "model", "developed by", "built by", "from ", "by ",
+                "我是", "我叫", "作为", "来自",
+                "i am", "i'm", "im ", "as ", "developed by", "built by", "from ",
             )
             return any(marker in text_lower for marker in identity_markers)
+
+        def normalize_model_alias(text):
+            return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", str(text or "").lower())
+
+        def robust_average(scores):
+            ranked_scores = sorted((float(score) for score in scores if score is not None), reverse=True)
+            if not ranked_scores:
+                return 0.0
+            top_scores = ranked_scores[:5]
+            if len(top_scores) >= 5:
+                core_scores = top_scores[1:-1]
+            elif len(top_scores) == 4:
+                core_scores = top_scores[1:]
+            else:
+                core_scores = top_scores
+            core_scores = core_scores or top_scores[:1]
+            return sum(core_scores) / len(core_scores)
 
         # 1. 查找相似的历史 Prompt 样本
         matched_samples = []
@@ -2061,10 +2523,8 @@ class ArenaDetectorApi:
             evidence_a.append(f"🔍 找到最相似的历史问题 (相似度 {best_sim_pct}%)：\"{best_match['sample']['prompt'][:30]}...\"")
             evidence_b.append(f"🔍 找到最相似的历史问题 (相似度 {best_sim_pct}%)：\"{best_match['sample']['prompt'][:30]}...\"")
             
-            model_max_sim_a = collections.defaultdict(float)
-            model_max_sim_b = collections.defaultdict(float)
-            model_sim_sample_a = {}
-            model_sim_sample_b = {}
+            model_history_a = collections.defaultdict(list)
+            model_history_b = collections.defaultdict(list)
 
             for item in matched_samples:
                 sample = item["sample"]
@@ -2080,40 +2540,75 @@ class ArenaDetectorApi:
                 seq_r_b = sequence_similarity(response_b, history_resp)
                 r_sim_b = (cos_r_b * 0.5) + (seq_r_b * 0.5)
 
-                weighted_sim_a = r_sim_a * p_sim
-                weighted_sim_b = r_sim_b * p_sim
+                weighted_sim_a = (max(p_sim, 1e-6) ** prompt_ratio) * (max(r_sim_a, 1e-6) ** response_ratio)
+                weighted_sim_b = (max(p_sim, 1e-6) ** prompt_ratio) * (max(r_sim_b, 1e-6) ** response_ratio)
 
-                if weighted_sim_a > model_max_sim_a[model_name]:
-                    model_max_sim_a[model_name] = weighted_sim_a
-                    model_sim_sample_a[model_name] = (weighted_sim_a, r_sim_a, p_sim, sample)
+                model_history_a[model_name].append({
+                    "score": weighted_sim_a,
+                    "response_similarity": r_sim_a,
+                    "prompt_similarity": p_sim,
+                    "sample": sample,
+                })
+                model_history_b[model_name].append({
+                    "score": weighted_sim_b,
+                    "response_similarity": r_sim_b,
+                    "prompt_similarity": p_sim,
+                    "sample": sample,
+                })
 
-                if weighted_sim_b > model_max_sim_b[model_name]:
-                    model_max_sim_b[model_name] = weighted_sim_b
-                    model_sim_sample_b[model_name] = (weighted_sim_b, r_sim_b, p_sim, sample)
+            def build_history_summary(grouped_samples):
+                summary = {}
+                for model_name, items in grouped_samples.items():
+                    ranked_items = sorted(items, key=lambda item: item["score"], reverse=True)
+                    top_scores = [item["score"] for item in ranked_items[:5]]
+                    history_score = robust_average(top_scores)
+                    support_bonus = min(0.10, max(0, len(ranked_items) - 1) * 0.025)
+                    summary[model_name] = {
+                        "score": min(1.25, history_score + support_bonus),
+                        "count": len(ranked_items),
+                        "best": ranked_items[0],
+                        "top_scores": top_scores,
+                    }
+                return summary
 
-            for model_name, w_sim in model_max_sim_a.items():
-                score_a[model_name] += w_sim * w_resp
+            history_summary_a = build_history_summary(model_history_a)
+            history_summary_b = build_history_summary(model_history_b)
 
-            for model_name, w_sim in model_max_sim_b.items():
-                score_b[model_name] += w_sim * w_resp
+            for model_name, summary in history_summary_a.items():
+                score_a[model_name] += summary["score"]
 
-            def append_history_similarity_evidence(evidence_list, side_label, model_sim_sample):
+            for model_name, summary in history_summary_b.items():
+                score_b[model_name] += summary["score"]
+
+            def append_history_similarity_evidence(evidence_list, side_label, model_history_summary):
                 ranked_items = sorted(
-                    model_sim_sample.items(),
-                    key=lambda item: item[1][0],
+                    model_history_summary.items(),
+                    key=lambda item: item[1]["score"],
                     reverse=True,
                 )
-                for model_name, (weighted_sim, raw_sim, prompt_sim, _sample) in ranked_items[:max_history_evidence]:
+                for model_name, summary in ranked_items[:max_history_evidence]:
+                    best = summary["best"]
                     evidence_list.append(
-                        f"📊 {side_label} 历史综合最像 [{model_name}]：{int(weighted_sim * 100)}% "
-                        f"(回复 {int(raw_sim * 100)}%，问题 {int(prompt_sim * 100)}%)"
+                        f"📊 {side_label} 历史综合最像 [{model_name}]：{int(summary['score'] * 100)}% "
+                        f"(回复 {int(best['response_similarity'] * 100)}%，问题 {int(best['prompt_similarity'] * 100)}%，样本 {summary['count']} 条)"
                     )
+                if len(ranked_items) > 1:
+                    top_model, top_summary = ranked_items[0]
+                    second_model, second_summary = ranked_items[1]
+                    top_family = detect_model_family(top_model)
+                    second_family = detect_model_family(second_model)
+                    if top_family and top_family == second_family:
+                        gap = top_summary["score"] - second_summary["score"]
+                        if gap < 0.08:
+                            evidence_list.append(
+                                f"⚠️ {top_family} 家族内版本接近，当前仅略偏向 [{top_model}]"
+                            )
                 folded_count = len(ranked_items) - max_history_evidence
                 if folded_count > 0:
                     evidence_list.append(f"📎 另有 {folded_count} 个历史候选参与计算，已折叠")
 
-            append_history_similarity_evidence(evidence_a, "助手 A", model_sim_sample_a)
-            append_history_similarity_evidence(evidence_b, "助手 B", model_sim_sample_b)
+            append_history_similarity_evidence(evidence_a, "助手 A", history_summary_a)
+            append_history_similarity_evidence(evidence_b, "助手 B", history_summary_b)
         else:
             evidence_a.append("ℹ️ 库中未找到高度相似的历史问题，采用全局指纹特征匹配模式")
             evidence_b.append("ℹ️ 库中未找到高度相似的历史问题，采用全局指纹特征匹配模式")
@@ -2127,6 +2622,8 @@ class ArenaDetectorApi:
                 return ""
             for sample in dataset_copy:
                 model_name = str(sample.get("model") or "").strip()
+                if is_model_excluded(model_name, sample.get("model_id"), excluded_models):
+                    continue
                 history_text = normalize_response_for_lock(sample.get("response") or "")
                 if model_name and history_text and history_text == normalized_text:
                     return model_name
@@ -2143,6 +2640,7 @@ class ArenaDetectorApi:
         def calculate_fingerprint_score(text, evidence_list):
             f_scores = collections.defaultdict(float)
             text_lower = str(text or "").lower()
+            text_alias = normalize_model_alias(text_lower)
             
             for model_name, keywords in fingerprints_dict.items():
                 match_count = 0
@@ -2155,6 +2653,8 @@ class ArenaDetectorApi:
                 
                 if match_count > 0:
                     concrete_targets = family_to_concrete_models.get(model_name, [])
+                    if not concrete_targets and model_name not in dataset_models:
+                        continue
                     base_score = min(1.0, match_count * 0.3)
                     
                     declaration_patterns = [
@@ -2196,13 +2696,14 @@ class ArenaDetectorApi:
                                 f"已分配给具体候选: {', '.join(concrete_targets[:3])}"
                             )
                     else:
-                        f_scores[model_name] += total_family_score
-                        evidence_list.append(f"🔑 命中 [{model_name}] 关键字指纹: {', '.join(matched_words)}")
+                        if model_name in dataset_models:
+                            f_scores[model_name] += total_family_score
+                            evidence_list.append(f"🔑 命中 [{model_name}] 关键字指纹: {', '.join(matched_words)}")
 
             concrete_mentions = []
             for concrete_model in dataset_models:
-                model_lower = concrete_model.lower()
-                if len(model_lower) >= 5 and model_lower in text_lower:
+                model_alias = normalize_model_alias(concrete_model)
+                if len(model_alias) >= 4 and model_alias in text_alias:
                     f_scores[concrete_model] += 0.9
                     concrete_mentions.append(concrete_model)
             if concrete_mentions:
@@ -2247,20 +2748,21 @@ class ArenaDetectorApi:
         for model in all_models:
             if not model:
                 continue
-            if matched_samples:
-                score_a[model] = score_a[model] + (f_scores_a[model] * w_finger)
-                score_b[model] = score_b[model] + (f_scores_b[model] * w_finger)
-            else:
-                score_a[model] = f_scores_a[model]
-                score_b[model] = f_scores_b[model]
+            score_a[model] = score_a[model] + (f_scores_a[model] * w_finger)
+            score_b[model] = score_b[model] + (f_scores_b[model] * w_finger)
 
         def get_probability_distribution(scores):
             family_labels = set(fingerprints_dict.keys())
             filtered_scores = {
                 m: s for m, s in scores.items()
-                if s > 0 and not (m in family_labels and family_to_concrete_models.get(m))
+                if s > 0
+                and not is_model_excluded(m, excluded_models=excluded_models)
+                and not (m in family_labels and family_to_concrete_models.get(m))
             }
-            valid_scores = filtered_scores or {m: s for m, s in scores.items() if s > 0}
+            valid_scores = filtered_scores or {
+                m: s for m, s in scores.items()
+                if s > 0 and not is_model_excluded(m, excluded_models=excluded_models)
+            }
             if not valid_scores:
                 return [{"model": "未知模型", "probability": 100}]
             
@@ -2271,7 +2773,7 @@ class ArenaDetectorApi:
 
             top_score = visible_items[0][1]
             second_score = visible_items[1][1] if len(visible_items) > 1 else 0.0
-            score_reference = max(w_resp if matched_samples else 1.0, 0.01)
+            score_reference = 1.0
             top_quality = min(1.0, top_score / score_reference)
             dominance = 0.0
             if top_score > 0:
@@ -2281,6 +2783,14 @@ class ArenaDetectorApi:
                 25 + (30 * top_quality) + (45 * top_quality * math.sqrt(dominance)) + (20 * dominance)
             ))
             top_probability = max(35, min(96, top_probability))
+
+            if len(visible_items) > 1:
+                top_model_name = visible_items[0][0]
+                second_model_name = visible_items[1][0]
+                top_family = detect_model_family(top_model_name)
+                second_family = detect_model_family(second_model_name)
+                if top_family and top_family == second_family and dominance < 0.18:
+                    top_probability = min(top_probability, 68)
 
             remainder = max(0, 100 - top_probability)
             tail_items = visible_items[1:]
@@ -2311,11 +2821,200 @@ class ArenaDetectorApi:
 
         return {
             "success": True,
-            "predictions_a": dist_a[:3],
-            "predictions_b": dist_b[:3],
+            "predictions_a": dist_a[:5],
+            "predictions_b": dist_b[:5],
             "evidence_a": compact_evidence(evidence_a),
             "evidence_b": compact_evidence(evidence_b)
         }
+
+
+def normalize_form_draft(value):
+    if not isinstance(value, dict):
+        value = {}
+    return {
+        "prompt": str(value.get("prompt") or ""),
+        "model": str(value.get("model") or ""),
+        "response": str(value.get("response") or ""),
+        "tags": str(value.get("tags") or ""),
+    }
+
+
+class ArenaApiRequestHandler(http.server.BaseHTTPRequestHandler):
+    server_version = "ArenaDetectorHTTP/1.0"
+
+    def log_message(self, format, *args):
+        monitor_log("HTTP", format % args)
+
+    def _api(self):
+        return getattr(self.server, "api", None)
+
+    def _allowed_origin(self):
+        origin = str(self.headers.get("Origin") or "").strip()
+        if not origin:
+            return ""
+        try:
+            parsed = urllib.parse.urlparse(origin)
+        except ValueError:
+            return None
+        if parsed.scheme in ("http", "https") and parsed.hostname in ("127.0.0.1", "localhost", "::1"):
+            return origin
+        return None
+
+    def _send_json(self, status_code, payload):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        allowed_origin = self._allowed_origin()
+        if allowed_origin:
+            self.send_header("Access-Control-Allow-Origin", allowed_origin)
+            self.send_header("Vary", "Origin")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def do_OPTIONS(self):
+        if self._allowed_origin() is None:
+            self._send_json(403, {"success": False, "error": "origin not allowed"})
+            return
+        self._send_json(200, {"success": True})
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/api/status":
+            api = self._api()
+            if not api:
+                self._send_json(500, {"success": False, "error": "API 未初始化"})
+                return
+            self._send_json(200, api.get_api_status())
+            return
+        if parsed.path == "/":
+            self._send_json(200, {"success": True, "service": "arena_detector", "endpoint": "/api/judge"})
+            return
+        self._send_json(404, {"success": False, "error": "not found"})
+
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path != "/api/judge":
+            self._send_json(404, {"success": False, "error": "not found"})
+            return
+
+        api = self._api()
+        if not api:
+            self._send_json(500, {"success": False, "error": "API 未初始化"})
+            return
+
+        if self._allowed_origin() is None:
+            self._send_json(403, {"success": False, "error": "origin not allowed"})
+            return
+
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            self._send_json(400, {"success": False, "error": "Content-Length 无效"})
+            return
+        if length < 0:
+            self._send_json(400, {"success": False, "error": "Content-Length 无效"})
+            return
+        if length > MAX_HTTP_REQUEST_BYTES:
+            self._send_json(413, {"success": False, "error": "请求体过大"})
+            return
+
+        content_type = str(self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if length and content_type and content_type != "application/json" and not content_type.endswith("+json"):
+            self._send_json(415, {"success": False, "error": "Content-Type 必须是 application/json"})
+            return
+
+        try:
+            raw_body = self.rfile.read(length).decode("utf-8") if length else "{}"
+        except UnicodeDecodeError:
+            self._send_json(400, {"success": False, "error": "请求体必须是 UTF-8"})
+            return
+
+        try:
+            payload = json.loads(raw_body or "{}")
+        except Exception:
+            self._send_json(400, {"success": False, "error": "请求体必须是 JSON"})
+            return
+        if not isinstance(payload, dict):
+            self._send_json(400, {"success": False, "error": "请求体 JSON 顶层必须是对象"})
+            return
+
+        prompt = payload.get("prompt") or payload.get("question") or ""
+        response = payload.get("response") or payload.get("reply") or payload.get("ai_reply") or ""
+        settings = payload.get("settings") if isinstance(payload.get("settings"), dict) else None
+
+        try:
+            result = api.judge_response(prompt, response, settings)
+        except Exception as e:
+            log_exception("HTTP", f"判定请求处理失败: {e}")
+            self._send_json(500, {"success": False, "error": "判定服务内部错误"})
+            return
+        status_code = 200 if result.get("success") else 400
+        self._send_json(status_code, result)
+
+
+def stop_http_api_server():
+    global HTTP_SERVER, HTTP_SERVER_THREAD
+    with HTTP_SERVER_LOCK:
+        server = HTTP_SERVER
+        thread = HTTP_SERVER_THREAD
+        HTTP_SERVER = None
+        HTTP_SERVER_THREAD = None
+    if server:
+        api = getattr(server, "api", None)
+        server_port = server.server_address[1]
+        try:
+            server.shutdown()
+        except Exception:
+            pass
+        try:
+            server.server_close()
+        except Exception:
+            pass
+        if api and getattr(api, "http_api_port", None) == server_port:
+            api.http_api_port = None
+        if thread and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+
+
+def start_http_api_server(api, preferred_port=None):
+    global HTTP_SERVER, HTTP_SERVER_THREAD
+    with HTTP_SERVER_LOCK:
+        if HTTP_SERVER_THREAD and HTTP_SERVER_THREAD.is_alive() and HTTP_SERVER:
+            return {"success": True, "port": api.http_api_port, "url": api.get_http_api_url()}
+
+        base_port = preferred_port if preferred_port is not None else load_global_config().get("http_api_port", HTTP_SERVER_PORT)
+        base_port = _normalize_port(base_port)
+
+        last_error = None
+        for port in range(base_port, min(65535, base_port + 19) + 1):
+            try:
+                server = _ArenaDetectorHttpServer(("127.0.0.1", port), ArenaApiRequestHandler)
+                server.api = api
+                thread = threading.Thread(target=server.serve_forever, name="ArenaApiServer", daemon=True)
+                thread.start()
+                HTTP_SERVER = server
+                HTTP_SERVER_THREAD = thread
+                api.http_api_port = port
+                try:
+                    save_global_config({"http_api_port": port})
+                except Exception as e:
+                    monitor_log("HTTP", f"保存 API 端口失败: {e}")
+                monitor_log("HTTP", f"本地 API 已启动: http://127.0.0.1:{port}/api/judge")
+                return {"success": True, "port": port, "url": api.get_http_api_url()}
+            except OSError as e:
+                last_error = e
+                continue
+            except Exception as e:
+                last_error = e
+                break
+
+        return {"success": False, "error": f"启动本地 API 失败: {last_error}"}
 
 # ==========================================
 # 高颜值前端 UI 代码 (HTML / CSS / JS)
@@ -2915,6 +3614,54 @@ HTML_CONTENT = """
             display: flex; gap: 8px;
         }
 
+        .btn-icon {
+            width: 28px;
+            height: 28px;
+            border: 1px solid var(--border-color);
+            border-radius: 6px;
+            background: rgba(255,255,255,0.03);
+            color: var(--text-secondary);
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            cursor: pointer;
+            transition: all 0.2s ease;
+        }
+        .btn-icon:hover {
+            border-color: var(--cyan);
+            color: var(--text-primary);
+            background: rgba(47, 209, 199, 0.08);
+        }
+        .btn-icon svg {
+            width: 14px;
+            height: 14px;
+            stroke: currentColor;
+            fill: none;
+            stroke-width: 2;
+        }
+
+        .copy-cell {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            cursor: pointer;
+            max-width: 100%;
+        }
+        .copy-cell .copy-text {
+            min-width: 0;
+            user-select: text;
+        }
+        .copy-cell .copy-hint {
+            flex: 0 0 auto;
+            opacity: 0;
+            transition: opacity 0.15s ease;
+            color: var(--cyan);
+            font-size: 11px;
+        }
+        .copy-cell:hover .copy-hint {
+            opacity: 1;
+        }
+
         /* 侧边滑出抽屉 */
         .drawer-overlay {
             position: fixed; top: 0; right: 0; width: 100vw; height: 100vh;
@@ -2931,11 +3678,57 @@ HTML_CONTENT = """
         .drawer.active { right: 0; }
         .drawer-body { flex: 1; overflow-y: auto; }
 
+        .drawer-meta {
+            display: flex;
+            justify-content: space-between;
+            gap: 8px;
+            margin-bottom: 12px;
+            color: var(--text-muted);
+            font-size: 11px;
+        }
+
         /* 配置指纹列表 */
         .fingerprints-list {
             display: flex; flex-direction: column; gap: 8px;
             max-height: 280px; overflow-y: auto;
         }
+
+        .app-settings-list {
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+        }
+
+        .app-setting-item {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 16px;
+            background: rgba(255,255,255,0.01);
+            border: 1px solid var(--border-color);
+            border-radius: 8px;
+            padding: 10px 12px;
+        }
+
+        .app-setting-copy {
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+            min-width: 0;
+        }
+
+        .app-setting-title {
+            font-size: 13px;
+            font-weight: 600;
+            color: var(--text-primary);
+        }
+
+        .app-setting-desc {
+            font-size: 11px;
+            color: var(--text-muted);
+            line-height: 1.45;
+        }
+
         .fingerprint-edit-item {
             display: grid; grid-template-columns: 80px 1fr;
             align-items: center; gap: 8px;
@@ -3450,11 +4243,49 @@ HTML_CONTENT = """
                     </div>
                 </div>
 
-                <div class="glass-panel">
-                    <div style="font-weight:600; font-size:14px; margin-bottom:12px;">模型口癖指纹定义</div>
-                    <div class="fingerprints-list" id="fingerprints-list-box"></div>
-                    <div style="margin-top:12px; display:flex; justify-content:flex-end;">
-                        <button class="btn-top" onclick="saveFingerprints()">💾 保存指纹配置</button>
+                <div>
+                    <div class="glass-panel">
+                        <div style="font-weight:600; font-size:14px; margin-bottom:12px;">应用行为</div>
+                        <div class="app-settings-list">
+                            <div class="app-setting-item">
+                                <div class="app-setting-copy">
+                                    <span class="app-setting-title">开机自启动</span>
+                                    <span class="app-setting-desc">登录 Windows 后自动启动 Arena Detector</span>
+                                </div>
+                                <label class="switch">
+                                    <input type="checkbox" id="cfg-auto-start" onchange="handleAppSettingToggle('auto_start', this.checked)">
+                                    <span class="slider"></span>
+                                </label>
+                            </div>
+                            <div class="app-setting-item">
+                                <div class="app-setting-copy">
+                                    <span class="app-setting-title">窗口始终置顶</span>
+                                    <span class="app-setting-desc">判定小窗和管理面板保持在其他窗口上方</span>
+                                </div>
+                                <label class="switch">
+                                    <input type="checkbox" id="cfg-always-on-top" onchange="handleAppSettingToggle('always_on_top', this.checked)">
+                                    <span class="slider"></span>
+                                </label>
+                            </div>
+                            <div class="app-setting-item" style="display:block;">
+                                <div class="app-setting-copy" style="margin-bottom:8px;">
+                                    <span class="app-setting-title">全局排除模型</span>
+                                    <span class="app-setting-desc">这些模型不会参与参考样本、证据或备选结果。</span>
+                                </div>
+                                <textarea id="cfg-excluded-models" class="input-textarea" style="min-height:72px;" placeholder="每行或用逗号填写一个模型，例如：gemini3.5flash"></textarea>
+                                <div style="display:flex; justify-content:flex-end; margin-top:8px;">
+                                    <button class="btn-top" onclick="saveExcludedModels()">保存排除项</button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="glass-panel">
+                        <div style="font-weight:600; font-size:14px; margin-bottom:12px;">模型口癖指纹定义</div>
+                        <div class="fingerprints-list" id="fingerprints-list-box"></div>
+                        <div style="margin-top:12px; display:flex; justify-content:flex-end;">
+                            <button class="btn-top" onclick="saveFingerprints()">💾 保存指纹配置</button>
+                        </div>
                     </div>
                 </div>
             </div>
@@ -3466,6 +4297,10 @@ HTML_CONTENT = """
     <div class="drawer" id="drawer">
         <div class="drawer-body">
             <h3 style="margin-bottom:16px;" id="drawer-title">新增采样记录</h3>
+            <div class="drawer-meta">
+                <span id="drawer-meta-status">新增时会记住上次输入内容</span>
+                <span id="drawer-meta-count"></span>
+            </div>
             <input type="hidden" id="form-id">
             <div class="input-group">
                 <label for="form-prompt">问题 (Prompt)</label>
@@ -3499,6 +4334,7 @@ HTML_CONTENT = """
         let currentWorkspace = "";
         let dataset = [];
         let config = { simThreshold: 60, wResp: 50, wFinger: 20 };
+        let formDraft = { prompt: "", model: "", response: "", tags: "" };
         let fingerprints = {
             "豆包": ["字节跳动", "豆包", "doubao", "bytedance", "coze"],
             "ChatGPT": ["openai", "chatgpt", "gpt-4o", "gpt-4", "gpt-3.5", "gpt-4o-mini", "chatgpt-4o"],
@@ -3515,9 +4351,18 @@ HTML_CONTENT = """
         let isMonitorActive = false;
         let isCollapsibleManualOpen = false;
         let defaultMonitorStarted = false;
+        let appConfig = { auto_start: false, always_on_top: false, excluded_models: [] };
+        let isApplyingAppConfig = false;
+        let isEditingSample = false;
+        const FORM_DRAFT_KEY = 'arena_detector_form_draft_v1';
+        const FORM_MODEL_KEY = 'arena_detector_last_model_v1';
+        const FORM_PROMPT_KEY = 'arena_detector_last_prompt_v1';
+        const DATASET_ACTIONS_COLSPAN = 5;
 
         window.addEventListener('pywebviewready', () => {
             setWindowModeFromNative('compact');
+            loadAppConfig();
+            bindSampleFormDraft();
 
             document.getElementById('toggle-monitor').checked = true;
             document.getElementById('toggle-collect').checked = true;
@@ -3611,6 +4456,78 @@ HTML_CONTENT = """
                     showToast('窗口缩放失败: ' + err, 'error');
                 });
             }
+        }
+
+        function applyAppConfig(configData) {
+            appConfig = {
+                auto_start: !!(configData && configData.auto_start),
+                always_on_top: !!(configData && configData.always_on_top),
+                excluded_models: Array.isArray(configData && configData.excluded_models)
+                    ? configData.excluded_models.map(item => String(item || '').trim()).filter(Boolean)
+                    : []
+            };
+            isApplyingAppConfig = true;
+            document.getElementById('cfg-auto-start').checked = appConfig.auto_start;
+            document.getElementById('cfg-always-on-top').checked = appConfig.always_on_top;
+            document.getElementById('cfg-excluded-models').value = appConfig.excluded_models.join('\\n');
+            isApplyingAppConfig = false;
+        }
+
+        function saveExcludedModels() {
+            const input = document.getElementById('cfg-excluded-models');
+            const excludedModels = input.value.split(/[，,\\n\\r]+/).map(item => item.trim()).filter(Boolean);
+            const previousConfig = Object.assign({}, appConfig);
+            window.pywebview.api.save_app_config({ excluded_models: excludedModels }).then(res => {
+                if (res.success) {
+                    applyAppConfig(res.config || Object.assign({}, previousConfig, { excluded_models: excludedModels }));
+                    showToast('✅ 全局模型排除项已保存', 'success');
+                } else {
+                    applyAppConfig(previousConfig);
+                    showToast('❌ 保存排除项失败: ' + res.error, 'error');
+                }
+            }).catch(err => {
+                applyAppConfig(previousConfig);
+                showToast('❌ 保存排除项异常: ' + err, 'error');
+            });
+        }
+
+        function loadAppConfig() {
+            window.pywebview.api.get_app_config().then(res => {
+                if (res.success) {
+                    applyAppConfig(res.config || {});
+                } else {
+                    showToast('读取应用配置失败: ' + res.error, 'error');
+                }
+            }).catch(err => {
+                showToast('读取应用配置异常: ' + err, 'error');
+            });
+        }
+
+        function handleAppSettingToggle(key, enabled) {
+            if (isApplyingAppConfig) {
+                return;
+            }
+
+            const previousConfig = Object.assign({}, appConfig);
+            const nextConfig = {};
+            nextConfig[key] = !!enabled;
+
+            window.pywebview.api.save_app_config(nextConfig).then(res => {
+                if (res.success) {
+                    applyAppConfig(res.config || Object.assign({}, previousConfig, nextConfig));
+                    if (key === 'auto_start') {
+                        showToast(enabled ? '已开启开机自启动' : '已关闭开机自启动');
+                    } else {
+                        showToast(enabled ? '窗口已设为始终置顶' : '窗口置顶已关闭');
+                    }
+                } else {
+                    applyAppConfig(previousConfig);
+                    showToast('保存应用配置失败: ' + res.error, 'error');
+                }
+            }).catch(err => {
+                applyAppConfig(previousConfig);
+                showToast('保存应用配置异常: ' + err, 'error');
+            });
         }
 
         // ==========================================
@@ -3792,6 +4709,153 @@ HTML_CONTENT = """
             setTimeout(() => { toast.classList.remove('active'); }, 3000);
         }
 
+        function escapeHtml(value) {
+            return String(value || '')
+                .replaceAll('&', '&amp;')
+                .replaceAll('<', '&lt;')
+                .replaceAll('>', '&gt;')
+                .replaceAll('"', '&quot;')
+                .replaceAll("'", '&#39;');
+        }
+
+        function loadFormDraft() {
+            try {
+                const raw = localStorage.getItem(FORM_DRAFT_KEY);
+                const legacyPrompt = localStorage.getItem(FORM_PROMPT_KEY) || '';
+                const legacyModel = localStorage.getItem(FORM_MODEL_KEY) || '';
+                if (raw) {
+                    const parsed = JSON.parse(raw);
+                    if (parsed && typeof parsed === 'object') {
+                        formDraft = {
+                            prompt: String(parsed.prompt || legacyPrompt || ''),
+                            model: String(parsed.model || legacyModel || ''),
+                            response: String(parsed.response || ''),
+                            tags: String(parsed.tags || '')
+                        };
+                        return;
+                    }
+                }
+                formDraft = {
+                    prompt: String(legacyPrompt || ''),
+                    model: String(legacyModel || ''),
+                    response: '',
+                    tags: ''
+                };
+            } catch (err) {
+                console.warn('loadFormDraft failed', err);
+            }
+        }
+
+        function saveFormDraft() {
+            try {
+                localStorage.setItem(FORM_DRAFT_KEY, JSON.stringify(formDraft));
+                localStorage.setItem(FORM_PROMPT_KEY, formDraft.prompt || '');
+                localStorage.setItem(FORM_MODEL_KEY, formDraft.model || '');
+            } catch (err) {
+                console.warn('saveFormDraft failed', err);
+            }
+        }
+
+        function syncFormDraftFromInputs() {
+            if (isEditingSample) {
+                return;
+            }
+            formDraft = {
+                prompt: document.getElementById('form-prompt').value,
+                model: document.getElementById('form-model').value,
+                response: document.getElementById('form-response').value,
+                tags: document.getElementById('form-tags').value
+            };
+            saveFormDraft();
+            updateDrawerMeta();
+        }
+
+        function applyFormDraftToInputs() {
+            document.getElementById('form-prompt').value = formDraft.prompt || '';
+            document.getElementById('form-model').value = formDraft.model || '';
+            document.getElementById('form-response').value = formDraft.response || '';
+            document.getElementById('form-tags').value = formDraft.tags || '';
+            updateDrawerMeta();
+        }
+
+        function bindSampleFormDraft() {
+            loadFormDraft();
+            const fields = ['form-prompt', 'form-model', 'form-response', 'form-tags'];
+            fields.forEach((fieldId) => {
+                const el = document.getElementById(fieldId);
+                if (el) {
+                    el.addEventListener('input', syncFormDraftFromInputs);
+                }
+            });
+        }
+
+        function updateDrawerMeta() {
+            const statusEl = document.getElementById('drawer-meta-status');
+            const countEl = document.getElementById('drawer-meta-count');
+            if (statusEl) {
+                if (isEditingSample) {
+                    statusEl.innerText = '编辑模式：当前修改不会覆盖新增草稿';
+                } else {
+                    statusEl.innerText = (formDraft.prompt || formDraft.model || formDraft.response || formDraft.tags)
+                        ? '已恢复上次填写内容'
+                        : '新增时会记住上次输入内容';
+                }
+            }
+            if (countEl) {
+                if (isEditingSample) {
+                    const idVal = document.getElementById('form-id').value;
+                    countEl.innerText = idVal ? `正在编辑 #${idVal}` : '正在编辑现有记录';
+                    return;
+                }
+                const parts = [];
+                if (formDraft.prompt) parts.push('问题已记住');
+                if (formDraft.model) parts.push('模型已记住');
+                countEl.innerText = parts.join(' · ');
+            }
+        }
+
+        function copyTextToClipboard(text, okMessage) {
+            const value = String(text || '');
+            if (!value) {
+                showToast('⚠️ 复制内容为空', 'error');
+                return;
+            }
+
+            const done = () => showToast(okMessage || '📋 已复制到剪贴板');
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(value).then(done).catch(() => fallbackCopyText(value, done));
+                return;
+            }
+            fallbackCopyText(value, done);
+        }
+
+        function fallbackCopyText(text, done) {
+            const ta = document.createElement('textarea');
+            ta.value = text;
+            ta.setAttribute('readonly', 'readonly');
+            ta.style.position = 'fixed';
+            ta.style.left = '-9999px';
+            ta.style.top = '0';
+            document.body.appendChild(ta);
+            ta.select();
+            try {
+                document.execCommand('copy');
+                done();
+            } catch (err) {
+                showToast('❌ 复制失败，请手动复制', 'error');
+            } finally {
+                document.body.removeChild(ta);
+            }
+        }
+
+        function copyTextFromEncoded(encoded, okMessage) {
+            try {
+                copyTextToClipboard(decodeURIComponent(encoded || ''), okMessage);
+            } catch (err) {
+                copyTextToClipboard(String(encoded || ''), okMessage);
+            }
+        }
+
         function clickSidebarTab(tabId, element) {
             document.querySelectorAll('.view-pane').forEach(pane => {
                 pane.classList.remove('active');
@@ -3893,11 +4957,12 @@ HTML_CONTENT = """
             cardB.classList.add('scanning');
 
             const predictorSettings = {
-                prompt_similarity_weight: config.wResp / 100,
+                prompt_similarity_weight: Math.max(10, 100 - config.wResp - config.wFinger) / 100,
                 response_similarity_weight: config.wResp / 100,
                 fingerprint_weight: config.wFinger / 100,
                 similarity_threshold: config.simThreshold / 100,
-                fingerprints: fingerprints
+                fingerprints: fingerprints,
+                excluded_models: appConfig.excluded_models
             };
 
             window.pywebview.api.predict_models(prompt, respA, respB, predictorSettings).then(res => {
@@ -3953,17 +5018,19 @@ HTML_CONTENT = """
         function createProbabilityBar(modelName, percent, colorType) {
             const wrapper = document.createElement('div');
             wrapper.className = 'prob-bar-container';
+            const safePercent = Math.max(0, Math.min(100, Number(percent) || 0));
+            const safeColorType = colorType === 'purple' ? 'purple' : 'cyan';
             wrapper.innerHTML = `
                 <div class="prob-labels">
-                    <span class="prob-name">${modelName}</span>
-                    <span class="prob-val" style="color:var(--${colorType})">${percent}%</span>
+                    <span class="prob-name">${escapeHtml(modelName)}</span>
+                    <span class="prob-val" style="color:var(--${safeColorType})">${safePercent}%</span>
                 </div>
                 <div class="prob-bg">
-                    <div class="prob-fill prob-fill-${colorType}" style="width: 0%"></div>
+                    <div class="prob-fill prob-fill-${safeColorType}" style="width: 0%"></div>
                 </div>
             `;
             setTimeout(() => {
-                wrapper.querySelector('.prob-fill').style.width = percent + '%';
+                wrapper.querySelector('.prob-fill').style.width = safePercent + '%';
             }, 100);
             return wrapper;
         }
@@ -4025,12 +5092,14 @@ HTML_CONTENT = """
                 const promptVal = item.prompt || "";
                 const modelVal = item.model || "";
                 const responseVal = item.response || "";
-                const tagsVal = item.tags || [];
+                const tagsVal = Array.isArray(item.tags)
+                    ? item.tags
+                    : (typeof item.tags === 'string' ? item.tags.split(',').map(t => t.trim()).filter(Boolean) : []);
                 return (
                     promptVal.toLowerCase().includes(query) ||
                     modelVal.toLowerCase().includes(query) ||
                     responseVal.toLowerCase().includes(query) ||
-                    tagsVal.some(t => (t || "").toLowerCase().includes(query))
+                    tagsVal.some(t => String(t || "").toLowerCase().includes(query))
                 );
             });
 
@@ -4043,16 +5112,37 @@ HTML_CONTENT = """
 
             filtered.forEach(item => {
                 const tr = document.createElement('tr');
-                const tagsHtml = item.tags ? item.tags.map(t => `<span class="tag-badge">${t}</span>`).join('') : '';
+                const tagsList = Array.isArray(item.tags)
+                    ? item.tags
+                    : (typeof item.tags === 'string' ? item.tags.split(',').map(t => t.trim()).filter(Boolean) : []);
+                const tagsHtml = tagsList.map(t => `<span class="tag-badge">${escapeHtml(t)}</span>`).join('');
                 const promptVal = item.prompt || "";
                 const responseVal = item.response || "";
                 const modelVal = item.model || "未知";
                 const respSummary = responseVal.length > 30 ? responseVal.substring(0, 30) + '...' : responseVal;
+                const promptEncoded = encodeURIComponent(promptVal).replaceAll("'", '%27');
+                const modelEncoded = encodeURIComponent(modelVal).replaceAll("'", '%27');
+                const responseEncoded = encodeURIComponent(responseVal).replaceAll("'", '%27');
 
                 tr.innerHTML = `
-                    <td><div class="table-prompt-cell" title="${promptVal}">${promptVal}</div></td>
-                    <td><span class="table-model-badge">${modelVal}</span></td>
-                    <td style="color:var(--text-secondary);" title="${responseVal}">${respSummary}</td>
+                    <td>
+                        <div class="copy-cell" title="点击复制问题" onclick="copyTextFromEncoded('${promptEncoded}', '📋 已复制问题')">
+                            <div class="copy-text table-prompt-cell">${escapeHtml(promptVal)}</div>
+                            <span class="copy-hint">复制</span>
+                        </div>
+                    </td>
+                    <td>
+                        <div class="copy-cell" title="点击复制模型归属" onclick="copyTextFromEncoded('${modelEncoded}', '📋 已复制模型名')">
+                            <span class="table-model-badge">${escapeHtml(modelVal)}</span>
+                            <span class="copy-hint">复制</span>
+                        </div>
+                    </td>
+                    <td style="color:var(--text-secondary);">
+                        <div class="copy-cell" title="点击复制回复内容" onclick="copyTextFromEncoded('${responseEncoded}', '📋 已复制回复')">
+                            <span class="copy-text">${escapeHtml(respSummary)}</span>
+                            <span class="copy-hint">复制</span>
+                        </div>
+                    </td>
                     <td><div style="display:flex; gap:3px;">${tagsHtml}</div></td>
                     <td>
                         <div class="actions-cell">
@@ -4070,12 +5160,10 @@ HTML_CONTENT = """
         }
 
         function showAddSampleDrawer() {
+            isEditingSample = false;
             document.getElementById('drawer-title').innerText = '新增采样数据';
             document.getElementById('form-id').value = '';
-            document.getElementById('form-prompt').value = '';
-            document.getElementById('form-model').value = '';
-            document.getElementById('form-response').value = '';
-            document.getElementById('form-tags').value = '';
+            applyFormDraftToInputs();
             
             document.getElementById('drawer-overlay').classList.add('active');
             document.getElementById('drawer').classList.add('active');
@@ -4085,12 +5173,16 @@ HTML_CONTENT = """
             const sample = dataset.find(item => item.id === id);
             if (!sample) return;
 
+            isEditingSample = true;
             document.getElementById('drawer-title').innerText = '编辑采样数据';
             document.getElementById('form-id').value = sample.id;
-            document.getElementById('form-prompt').value = sample.prompt;
-            document.getElementById('form-model').value = sample.model;
-            document.getElementById('form-response').value = sample.response;
-            document.getElementById('form-tags').value = sample.tags ? sample.tags.join(', ') : '';
+            document.getElementById('form-prompt').value = sample.prompt || '';
+            document.getElementById('form-model').value = sample.model || '';
+            document.getElementById('form-response').value = sample.response || '';
+            document.getElementById('form-tags').value = Array.isArray(sample.tags)
+                ? sample.tags.join(', ')
+                : (typeof sample.tags === 'string' ? sample.tags : '');
+            updateDrawerMeta();
 
             document.getElementById('drawer-overlay').classList.add('active');
             document.getElementById('drawer').classList.add('active');
@@ -4099,6 +5191,8 @@ HTML_CONTENT = """
         function closeDrawer() {
             document.getElementById('drawer-overlay').classList.remove('active');
             document.getElementById('drawer').classList.remove('active');
+            isEditingSample = false;
+            updateDrawerMeta();
         }
 
         function submitSampleForm() {
@@ -4123,10 +5217,23 @@ HTML_CONTENT = """
                 tags
             };
 
+            if (!id) {
+                formDraft = {
+                    prompt: document.getElementById('form-prompt').value,
+                    model: document.getElementById('form-model').value,
+                    response: document.getElementById('form-response').value,
+                    tags: document.getElementById('form-tags').value
+                };
+                saveFormDraft();
+            }
+
             window.pywebview.api.save_sample(currentWorkspace, sample).then(res => {
                 if (res.success) {
                     dataset = res.data;
                     renderTable();
+                    if (!id) {
+                        applyFormDraftToInputs();
+                    }
                     closeDrawer();
                     showToast('✅ 数据已保存');
                 } else {
@@ -4178,8 +5285,8 @@ HTML_CONTENT = """
                 const item = document.createElement('div');
                 item.className = 'fingerprint-edit-item';
                 item.innerHTML = `
-                    <span class="fp-name">${modelName}</span>
-                    <input type="text" class="fp-input" data-model="${modelName}" value="${keywords.join(', ')}">
+                    <span class="fp-name">${escapeHtml(modelName)}</span>
+                    <input type="text" class="fp-input" data-model="${escapeHtml(modelName)}" value="${escapeHtml(keywords.join(', '))}">
                 `;
                 container.appendChild(item);
             });
@@ -4218,7 +5325,15 @@ HTML_CONTENT = """
 
 if __name__ == '__main__':
     api = ArenaDetectorApi()
+    startup_config = load_global_config()
+    http_api_result = start_http_api_server(api, startup_config.get("http_api_port"))
+    if http_api_result.get("success"):
+        monitor_log("HTTP", f"外部 API 可用: {http_api_result.get('url')}")
+    else:
+        monitor_log("HTTP", f"外部 API 启动失败: {http_api_result.get('error')}")
+
     def on_webview_started(window):
+        api.set_window_on_top(startup_config.get("always_on_top"))
         setup_system_tray(api)
 
     webview.create_window(
@@ -4234,9 +5349,10 @@ if __name__ == '__main__':
         transparent=False,
         background_color='#0f141b',
         min_size=(400, 580),
-        on_top=False
+        on_top=startup_config.get("always_on_top", False)
     )
     debug_enabled = os.environ.get("ARENA_DETECTOR_DEBUG", "").strip().lower() in {"1", "true", "yes", "on"}
     webview.start(on_webview_started, (webview.windows[0],), debug=debug_enabled)
+    stop_http_api_server()
     api.stop_auto_monitor()
     stop_system_tray()

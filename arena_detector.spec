@@ -2,7 +2,7 @@
 
 
 a = Analysis(
-    ['C:\\Users\\QIU\\Desktop\\arena_detector\\arena_app.py'],
+    ['arena_app.py'],
     pathex=[],
     binaries=[],
     datas=[],
